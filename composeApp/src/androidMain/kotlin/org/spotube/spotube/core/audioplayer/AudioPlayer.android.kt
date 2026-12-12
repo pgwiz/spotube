@@ -48,6 +48,10 @@ import kotlinx.coroutines.withContext
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 
+private const val MAX_ERROR_RECOVERIES = 3
+private const val MAX_STALL_RECOVERIES = 3
+private const val STALL_TICKS = 60 // 60 x 250ms position loop = ~15s without progress
+
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface {
 
@@ -142,6 +146,75 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
 
     private var lastPlaybackState = Player.STATE_IDLE
 
+    // Bounded hang/error recovery, reset per media item.
+    private var recoveryMediaId: String? = null
+    private var errorRecoveryAttempts = 0
+    private var stallRecoveryAttempts = 0
+    private var stallTicks = 0
+    private var lastBufferedPositionMs = -1L
+
+    private fun resetRecoveryForCurrentItem() {
+        val mediaId = exoPlayer.currentMediaItem?.mediaId
+        if (mediaId != recoveryMediaId) {
+            recoveryMediaId = mediaId
+            errorRecoveryAttempts = 0
+            stallRecoveryAttempts = 0
+            stallTicks = 0
+            lastBufferedPositionMs = -1L
+        }
+    }
+
+    private fun scheduleErrorRecovery() {
+        resetRecoveryForCurrentItem()
+        if (disposed || errorRecoveryAttempts >= MAX_ERROR_RECOVERIES) return
+        val mediaId = recoveryMediaId ?: return
+        val positionMs = exoPlayer.currentPosition.coerceAtLeast(0)
+        val wasPlaying = exoPlayer.playWhenReady
+        errorRecoveryAttempts++
+        val attempt = errorRecoveryAttempts
+        scope.launch {
+            delay(1_000L shl (attempt - 1))
+            if (disposed || exoPlayer.currentMediaItem?.mediaId != mediaId) return@launch
+            kermitLogger.w { "Recovering playback after error (attempt $attempt) at ${positionMs}ms" }
+            exoPlayer.seekTo(positionMs)
+            exoPlayer.prepare()
+            exoPlayer.playWhenReady = wasPlaying
+        }
+    }
+
+    /**
+     * Stall watchdog: buffering with no buffered-position progress for ~15s means the proxy
+     * request is wedged (upstream socket hanging inside its retry loop). Seeking to the
+     * current position forces a fresh range request instead of hanging indefinitely.
+     */
+    private fun checkForStall() {
+        resetRecoveryForCurrentItem()
+        val stalled = exoPlayer.playbackState == Player.STATE_BUFFERING && exoPlayer.playWhenReady
+        if (!stalled) {
+            stallTicks = 0
+            lastBufferedPositionMs = exoPlayer.bufferedPosition
+            return
+        }
+        if (exoPlayer.bufferedPosition != lastBufferedPositionMs) {
+            lastBufferedPositionMs = exoPlayer.bufferedPosition
+            stallTicks = 0
+            return
+        }
+        stallTicks++
+        if (stallTicks >= STALL_TICKS && stallRecoveryAttempts < MAX_STALL_RECOVERIES) {
+            stallTicks = 0
+            stallRecoveryAttempts++
+            val positionMs = exoPlayer.currentPosition.coerceAtLeast(0)
+            kermitLogger.w {
+                "Playback stalled buffering at ${positionMs}ms; re-requesting stream (attempt $stallRecoveryAttempts)"
+            }
+            exoPlayer.seekTo(positionMs)
+            exoPlayer.prepare()
+            exoPlayer.playWhenReady = true
+        }
+    }
+
+
     init {
         exoPlayer.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -160,6 +233,11 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
                 kermitLogger.e(error) { "ExoPlayer error: ${error.errorCodeName} (${error.errorCode}): ${error.message}" }
                 Log.e("AudioPlayer", "ExoPlayer error: ${error.errorCodeName} (${error.errorCode}): ${error.message}", error)
                 _error.tryEmit(error)
+                // Previously the error was only logged/emitted and playback stayed dead until
+                // the user skipped. Re-prepare the same item at the same position (the local
+                // proxy force-refreshes a stale upstream URL on the new request), bounded so
+                // a permanently broken stream cannot loop forever.
+                scheduleErrorRecovery()
             }
 
             override fun onRepeatModeChanged(repeatMode: Int) {
@@ -180,6 +258,7 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
 
         scope.launch {
             while (isActive && !disposed) {
+                checkForStall()
                 _position.tryEmit(exoPlayer.currentPosition.milliseconds)
                 _duration.tryEmit(
                     if (exoPlayer.duration > 0) exoPlayer.duration.milliseconds else Duration.ZERO
@@ -191,6 +270,7 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
     }
 
     private fun syncPlaybackState(playbackState: Int) {
+        if (playbackState == Player.STATE_READY) errorRecoveryAttempts = 0
         if (playbackState == Player.STATE_ENDED && lastPlaybackState != Player.STATE_ENDED) {
             _completion.tryEmit(Unit)
             _playerState.tryEmit(PlayerState.COMPLETED)

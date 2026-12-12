@@ -8,6 +8,8 @@ import org.spotube.plugin_interfaces.plugin_apis.metadata.track.MetadataTrack
 import org.spotube.spotube.core.audioplayer.QueueEntry
 import org.spotube.spotube.modules.settings.UserSettings
 import co.touchlab.kermit.Logger
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
@@ -729,5 +731,20 @@ class StreamingUrlRepositoryBehaviorTest {
         // and falls back to cached stream candidates
         val recovered = h.repository.resolveStreamInfo(track("t1"), forceRefresh = true)
         assertEquals("https://example.com/high.opus", recovered?.url)
+    }
+
+    @Test
+    fun `concurrent resolutions of the same track are coalesced into one plugin call`() = runTest {
+        val h = Harness()
+        val plugin = h.selectPlugin("pluginA")
+        plugin.audioAPI.onGetStreamsByTrack = {
+            delay(200)
+            listOf(streamedSource("src1", listOf(stream("https://example.com/a.opus"))))
+        }
+
+        val results = List(3) { async { h.repository.resolveStreamInfo(track("t1")) } }.awaitAll()
+
+        assertTrue(results.all { it?.url == "https://example.com/a.opus" })
+        assertEquals(1, plugin.audioAPI.getStreamsByTrackCallCount)
     }
 }

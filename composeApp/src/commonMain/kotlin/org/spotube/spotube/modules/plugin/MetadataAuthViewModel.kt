@@ -38,6 +38,8 @@ import org.koin.core.component.KoinComponent
 data class MetadataAuthUiState(
     /** True when the selected metadata plugin needs an account and the user isn't signed in. */
     val loginRequired: Boolean = false,
+    /** True while a persisted session may still be restoring; never show the login prompt yet. */
+    val isAuthRestoring: Boolean = false,
     val pluginName: String? = null,
     /** True while a login started from the prompt is still running. */
     val isLoggingIn: Boolean = false)
@@ -54,16 +56,24 @@ class MetadataAuthViewModel(
 
     val uiState: StateFlow<MetadataAuthUiState> = combine(
         pluginManager.selectedMetadataPlugin.flatMapLatest { service ->
-            if (service == null) flowOf(false) else loginRequiredFlow(service)
+            if (service == null) flowOf(false to false) else loginRequiredFlow(service)
         },
         pluginManager.state,
-        isLoggingIn) { loginRequired, managerState, loggingIn ->
+        isLoggingIn) { (loginRequired, restoring), managerState, loggingIn ->
         val name = (managerState as? PluginManagerStates.Data)
             ?.selectedPlugins?.get(PluginAbility.METADATA)?.name
-        MetadataAuthUiState(loginRequired = loginRequired, pluginName = name, isLoggingIn = loggingIn)
+        MetadataAuthUiState(
+            loginRequired = loginRequired,
+            isAuthRestoring = restoring,
+            pluginName = name,
+            isLoggingIn = loggingIn)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), MetadataAuthUiState())
 
-    private fun loginRequiredFlow(service: org.spotube.spotube.core.zipline.PluginService): Flow<Boolean> = flow {
+    /** (loginRequired, isAuthRestoring). Login is only required once the plugin's auth state
+     * is actually known — its flow starts at false while a persisted session restores, and
+     * reading that as signed-out flashed the login prompt on every cold start. */
+    private fun loginRequiredFlow(
+        service: org.spotube.spotube.core.zipline.PluginService): Flow<Pair<Boolean, Boolean>> = flow {
         val requiresAuth = try {
             service.use { coreAPI.requiresAuthentication }
         } catch (e: Exception) {
@@ -71,9 +81,11 @@ class MetadataAuthViewModel(
             false
         }
         if (!requiresAuth) {
-            emit(false)
+            emit(false to false)
         } else {
-            service.loggedInFlow.collect { emit(!it) }
+            combine(service.loggedInFlow, service.authStateKnownFlow) { loggedIn, known ->
+                (!loggedIn && known) to !known
+            }.collect { emit(it) }
         }
     }
 

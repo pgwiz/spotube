@@ -38,6 +38,8 @@ import kotlin.math.abs
 import kotlin.time.Clock
 import io.ktor.http.Url
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
@@ -195,7 +197,40 @@ class StreamingUrlRepository(
         return resolveStreamInfo(queueEntry.track, forceRefresh, fallbackToLowerQuality = fallbackToLowerQuality)
     }
 
+    // In-flight resolutions, keyed by everything that changes the result. The proxy, the
+    // lookahead prefetch and proxy retries routinely ask for the same track at the same time;
+    // without coalescing each one queued a full plugin resolution on the plugin's single
+    // dispatcher thread, so a track could take several sequential 15s resolutions to start.
+    private val inFlightMutex = Mutex()
+    private val inFlightResolutions = mutableMapOf<String, Deferred<StreamInfo?>>()
+
     suspend fun resolveStreamInfo(
+        track: MetadataTrack,
+        forceRefresh: Boolean = false,
+        request: StreamRequest? = null,
+        fallbackToLowerQuality: Boolean = false
+    ): StreamInfo? {
+        val key = "${track.id}|$forceRefresh|$fallbackToLowerQuality|${request?.format}|${request?.quality}|${request?.progressiveOnly}"
+        val deferred = inFlightMutex.withLock {
+            inFlightResolutions[key] ?: scope.async {
+                resolveStreamInfoInternal(track, forceRefresh, request, fallbackToLowerQuality)
+            }.also { created ->
+                inFlightResolutions[key] = created
+                created.invokeOnCompletion {
+                    scope.launch {
+                        inFlightMutex.withLock {
+                            if (inFlightResolutions[key] === created) inFlightResolutions.remove(key)
+                        }
+                    }
+                }
+            }
+        }
+        // Awaiting a shared Deferred: one caller being cancelled (e.g. prefetch yielding to
+        // buffering) does not cancel the resolution other callers are waiting on.
+        return deferred.await()
+    }
+
+    private suspend fun resolveStreamInfoInternal(
         track: MetadataTrack,
         forceRefresh: Boolean = false,
         request: StreamRequest? = null,

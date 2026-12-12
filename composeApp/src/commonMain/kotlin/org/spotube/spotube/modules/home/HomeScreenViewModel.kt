@@ -26,7 +26,11 @@ import org.spotube.plugin_interfaces.plugin_apis.metadata.common.PaginationResul
 import org.spotube.plugin_interfaces.plugin_apis.metadata.common.PaginationStrategy
 import org.spotube.spotube.core.di.injectLogger
 import org.spotube.spotube.modules.plugin.PluginManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -83,27 +87,56 @@ class HomeScreenViewModel(
     private val state = MutableStateFlow<HomeScreenState>(HomeScreenState.Loading)
     val uiState = state.asStateFlow()
 
+    private var loadJob: Job? = null
+
     init {
+        // Cache-first: render the persisted home snapshot immediately, before the plugin has
+        // even started, then refresh behind it when auth/plugin state settles.
+        viewModelScope.launch {
+            repository.loadSnapshot()?.let { snapshot ->
+                if (state.value is HomeScreenState.Loading) {
+                    state.value = HomeScreenState.Data.Loaded(
+                        featuredItems = snapshot.featuredItems,
+                        genres = snapshot.genres,
+                        selectedGenreId = snapshot.selectedGenreId,
+                        browseSections = snapshot.browseSections,
+                        paginationStrategies = emptyMap())
+                }
+            }
+        }
         viewModelScope.launch {
             pluginManager.selectedMetadataPlugin
                 .filterNotNull()
                 .flatMapLatest { it.loggedInFlow }
                 .distinctUntilChanged().collect {
-                    loadInitialData()
+                    loadJob?.cancel()
+                    loadJob = viewModelScope.launch { loadInitialData() }
                 }
         }
     }
 
     private suspend fun loadInitialData() = runCatching {
-        state.value = HomeScreenState.Loading
-        val featuredItems = repository.featuredItems() ?: emptyList()
-        val genres = repository.genres() ?: emptyList()
+        // Keep showing cached/stale content during a refresh instead of blanking to Loading
+        // on every auth-state emission.
+        if (state.value !is HomeScreenState.Data) {
+            state.value = HomeScreenState.Loading
+        }
+        // Featured and genres are independent plugin calls; running them sequentially made
+        // cold-start home wait for both round-trips back to back.
+        val (featuredItems, genres) = coroutineScope {
+            val featured = async { repository.featuredItems() ?: emptyList() }
+            val genreList = async { repository.genres() ?: emptyList() }
+            featured.await() to genreList.await()
+        }
         val firstGenreId = genres.firstOrNull()?.id
+        val previous = state.value as? HomeScreenState.Data
         val browseSections = mutableMapOf<String, List<MetadataBrowseSection>?>()
         val paginationStrategies = mutableMapOf<String, PaginationStrategy?>()
         if (firstGenreId != null) {
+            // Show the cached sections for this genre while the fresh list loads.
+            previous?.browseSections?.get(firstGenreId)?.let { browseSections[firstGenreId] = it }
             val result = repository.list(firstGenreId)
-            browseSections[firstGenreId] = result?.items ?: emptyList()
+            browseSections[firstGenreId] = result?.items ?: browseSections[firstGenreId] ?: emptyList()
             paginationStrategies[firstGenreId] = result?.nextPagination
         }
         state.value = HomeScreenState.Data.Loaded(
@@ -112,9 +145,23 @@ class HomeScreenViewModel(
             selectedGenreId = firstGenreId,
             browseSections = browseSections,
             paginationStrategies = paginationStrategies)
+        pluginManager.selectedMetadataPlugin.value?.pluginId?.let { pluginId ->
+            repository.saveSnapshot(
+                HomeSnapshot(
+                    pluginId = pluginId,
+                    featuredItems = featuredItems,
+                    genres = genres,
+                    selectedGenreId = firstGenreId,
+                    browseSections = browseSections.filterValues { it != null }
+                        .mapValues { it.value!! }))
+        }
     }.onFailure { e ->
+        if (e is CancellationException) throw e
         logger.e(e) { "Failed to load home screen data" }
-        state.value = HomeScreenState.Error(e.message ?: getString(Res.string.common_unknown_error))
+        // A failed refresh must not replace usable cached content with an error screen.
+        if (state.value !is HomeScreenState.Data) {
+            state.value = HomeScreenState.Error(e.message ?: getString(Res.string.common_unknown_error))
+        }
     }
 
     fun selectGenre(genreId: String) {
@@ -162,7 +209,8 @@ class HomeScreenViewModel(
     }
 
     fun refresh() {
-        viewModelScope.launch {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
             repository.invalidateCaches()
             loadInitialData()
         }

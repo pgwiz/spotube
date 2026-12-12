@@ -96,7 +96,11 @@ fun MetadataPluginGuard(
 
     when (val s = state) {
         is MetadataPluginGuardState.Available ->
-            if (requireLogin && authState.loginRequired) {
+            if (requireLogin && authState.isAuthRestoring) {
+                // Persisted session may still be restoring: hold a neutral surface rather
+                // than flashing the login prompt (or content that needs the account).
+                Box(Modifier.fillMaxSize().background(MillenniumTheme.colors.background))
+            } else if (requireLogin && authState.loginRequired) {
                 Column(Modifier.fillMaxSize().background(MillenniumTheme.colors.background)) {
                     if (showTopBar) ApplicationMainBar(backButton = backButton)
                     Box(
