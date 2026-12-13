@@ -176,6 +176,7 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
             delay(1_000L shl (attempt - 1))
             if (disposed || exoPlayer.currentMediaItem?.mediaId != mediaId) return@launch
             kermitLogger.w { "Recovering playback after error (attempt $attempt) at ${positionMs}ms" }
+            PlaybackMonitor.onErrorRecovery(attempt, mediaId, positionMs)
             exoPlayer.seekTo(positionMs)
             exoPlayer.prepare()
             exoPlayer.playWhenReady = wasPlaying
@@ -208,6 +209,12 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
             kermitLogger.w {
                 "Playback stalled buffering at ${positionMs}ms; re-requesting stream (attempt $stallRecoveryAttempts)"
             }
+            PlaybackMonitor.onStall(
+                stallRecoveryAttempts,
+                exoPlayer.currentMediaItem?.mediaId,
+                positionMs,
+                exoPlayer.bufferedPosition,
+            )
             exoPlayer.seekTo(positionMs)
             exoPlayer.prepare()
             exoPlayer.playWhenReady = true
@@ -226,12 +233,19 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
             }
 
             override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
+                PlaybackMonitor.onTrackRequested(mediaItem?.mediaId)
                 syncCurrentItem()
             }
 
             override fun onPlayerError(error: PlaybackException) {
                 kermitLogger.e(error) { "ExoPlayer error: ${error.errorCodeName} (${error.errorCode}): ${error.message}" }
                 Log.e("AudioPlayer", "ExoPlayer error: ${error.errorCodeName} (${error.errorCode}): ${error.message}", error)
+                PlaybackMonitor.onError(
+                    error.errorCodeName,
+                    error.errorCode,
+                    exoPlayer.currentMediaItem?.mediaId,
+                    exoPlayer.currentPosition.coerceAtLeast(0),
+                )
                 _error.tryEmit(error)
                 // Previously the error was only logged/emitted and playback stayed dead until
                 // the user skipped. Re-prepare the same item at the same position (the local
@@ -270,6 +284,18 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
     }
 
     private fun syncPlaybackState(playbackState: Int) {
+        PlaybackMonitor.onPlaybackState(
+            when (playbackState) {
+                Player.STATE_IDLE -> "IDLE"
+                Player.STATE_BUFFERING -> "BUFFERING"
+                Player.STATE_READY -> "READY"
+                Player.STATE_ENDED -> "ENDED"
+                else -> "UNKNOWN"
+            },
+            exoPlayer.currentMediaItem?.mediaId,
+            exoPlayer.currentPosition.coerceAtLeast(0),
+            exoPlayer.bufferedPosition.coerceAtLeast(0),
+        )
         if (playbackState == Player.STATE_READY) errorRecoveryAttempts = 0
         if (playbackState == Player.STATE_ENDED && lastPlaybackState != Player.STATE_ENDED) {
             _completion.tryEmit(Unit)
