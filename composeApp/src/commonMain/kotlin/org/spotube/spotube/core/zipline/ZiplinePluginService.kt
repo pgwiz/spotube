@@ -57,6 +57,9 @@ import org.spotube.plugin_interfaces.plugin_apis.metadata.user.MetadataUserAPI
 import org.spotube.plugin_interfaces.plugin_apis.metadata.user.MetadataUserAPI_SERVICE_NAME
 import org.spotube.plugin_interfaces.plugin_apis.scrobble.ScrobbleAPI
 import org.spotube.plugin_interfaces.plugin_apis.scrobble.ScrobbleAPI_SERVICE_NAME
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import org.spotube.spotube.core.db.Database
 import org.spotube.spotube.core.di.injectLogger
 import org.spotube.spotube.core.webview.WebViewController
 import org.spotube.spotube.core.zipline.host_apis.RealCryptoAPI
@@ -74,15 +77,20 @@ import io.ktor.http.decodeURLQueryComponent
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okio.Path.Companion.toPath
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
@@ -121,6 +129,7 @@ open class ZiplinePluginService(
     private val logger by injectLogger<ZiplinePluginService>()
     private val webViewController: WebViewController by inject()
     private val publicSuffixes: PublicSuffixListRepository by inject()
+    private val database: Database by inject()
 
     private val scope = CoroutineScope(SupervisorJob() + ziplineDispatcher.dispatcher)
     private val ziplineExceptionHandler = CoroutineExceptionHandler { _, throwable ->
@@ -156,6 +165,36 @@ open class ZiplinePluginService(
 
     private val loggedInStateFlow = MutableStateFlow(false)
     override val loggedInFlow: StateFlow<Boolean> = loggedInStateFlow.asStateFlow()
+
+    private val authStateKnownStateFlow = MutableStateFlow(false)
+    override val authStateKnownFlow: StateFlow<Boolean> = authStateKnownStateFlow.asStateFlow()
+
+    // Host-side, non-secret "was signed in last time" hint (a boolean only; the session itself
+    // stays in the plugin's own persisted storage). It lets a cold start render as signed in
+    // while the plugin restores its session, instead of flashing the login prompt because
+    // loggedInFlow starts at false. Reconciled against the plugin's real flow below.
+    private val rememberedLoginKey = booleanPreferencesKey("host:last_known_logged_in:${pluginInfo.id}")
+    private val hintScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var rememberedLoggedIn: Boolean? = null
+    private var authGraceJob: Job? = null
+
+    private fun persistRememberedLoggedIn(loggedIn: Boolean) {
+        hintScope.launch {
+            runCatching {
+                database.pluginsDataStore.edit { it[rememberedLoginKey] = loggedIn }
+            }.onFailure { logger.w(it) { "[$applicationName] Failed to persist remembered-login hint" } }
+        }
+    }
+
+    private suspend fun seedRememberedLoggedIn() {
+        rememberedLoggedIn = withTimeoutOrNull(2_000) {
+            runCatching { database.pluginsDataStore.data.first()[rememberedLoginKey] }.getOrNull()
+        }
+        if (rememberedLoggedIn == true) {
+            loggedInStateFlow.value = true
+            trace("start(): seeded signed-in state from remembered-login hint")
+        }
+    }
 
     private fun bindHostServices(zipline: Zipline) {
         trace("initializer(): binding host APIs")
@@ -267,7 +306,35 @@ open class ZiplinePluginService(
     private fun runLogInFlowObservers() = scope.launch {
         val coreAPI = serviceRegistry[CoreAPI::class] as CoreAPI
         coreAPI.loggedInFlow.collect { isLoggedIn ->
-            loggedInStateFlow.value = isLoggedIn
+            when {
+                isLoggedIn -> {
+                    authGraceJob?.cancel()
+                    authGraceJob = null
+                    authStateKnownStateFlow.value = true
+                    loggedInStateFlow.value = true
+                    persistRememberedLoggedIn(true)
+                }
+                authStateKnownStateFlow.value -> {
+                    // A real sign-out / expired session after the state was settled.
+                    loggedInStateFlow.value = false
+                    persistRememberedLoggedIn(false)
+                }
+                else -> {
+                    // Initial false may just mean "session not restored yet": plugins restore
+                    // asynchronously after initialize(). Hold the seeded state for a grace
+                    // window (longer when we remember a signed-in session) and only then
+                    // settle on signed-out, so the login prompt never flashes.
+                    if (authGraceJob?.isActive != true) {
+                        val graceMs = if (rememberedLoggedIn == true) 6_000L else 2_000L
+                        authGraceJob = scope.launch {
+                            delay(graceMs)
+                            authStateKnownStateFlow.value = true
+                            loggedInStateFlow.value = false
+                            persistRememberedLoggedIn(false)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -279,6 +346,7 @@ open class ZiplinePluginService(
                 return
             }
 
+            seedRememberedLoggedIn()
             logger.d { "[$applicationName] start(): loading plugin from $manifestUrl" }
             withContext(ziplineDispatcher.dispatcher) {
                 trace("start(): inside zipline dispatcher before loadOnce")
@@ -333,7 +401,10 @@ open class ZiplinePluginService(
                 }
             }
             serviceRegistry.clear()
+            authGraceJob?.cancel()
             scope.cancel()
+            hintScope.cancel()
+            authStateKnownStateFlow.value = false
             loggedInStateFlow.value = false
             ziplineDispatcher.close()
             trace("stop(): completed")

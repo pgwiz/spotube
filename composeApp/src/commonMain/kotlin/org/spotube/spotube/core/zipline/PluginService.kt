@@ -29,6 +29,7 @@ import org.spotube.plugin_interfaces.plugin_apis.metadata.search.MetadataSearchA
 import org.spotube.plugin_interfaces.plugin_apis.metadata.track.MetadataTrackAPI
 import org.spotube.plugin_interfaces.plugin_apis.metadata.user.MetadataUserAPI
 import org.spotube.plugin_interfaces.plugin_apis.scrobble.ScrobbleAPI
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.reflect.KClass
 
@@ -54,6 +55,14 @@ class PluginServiceScope(private val registry: Map<KClass<*>, ZiplineService>) {
 interface PluginService {
     val pluginId: String
     val loggedInFlow: StateFlow<Boolean>
+
+    /**
+     * False while the plugin may still be restoring a persisted session after start, so
+     * [loggedInFlow]'s initial `false` must not be read as "logged out" yet (that reading is
+     * what flashed the login prompt on every cold start for signed-in users). Services that
+     * know their auth state immediately keep the default.
+     */
+    val authStateKnownFlow: StateFlow<Boolean> get() = MutableStateFlow(true)
 
     suspend fun start()
     suspend fun stop()

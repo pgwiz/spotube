@@ -23,6 +23,7 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
 import kotlinx.coroutines.runBlocking
 import java.net.InetAddress
+import java.net.Proxy
 import java.net.ServerSocket
 import java.net.URI
 import kotlin.test.Test
@@ -33,8 +34,21 @@ import kotlin.test.assertTrue
 class ServerBinderTest {
     private val host = "127.0.0.1"
 
-    private fun health(port: Int) =
-        URI("http://$host:$port/health").toURL().readText()
+    private fun health(port: Int): String {
+        // The engine reports its bound port before the accept loop is necessarily
+        // serving; retry briefly instead of racing the first request.
+        var last: Exception? = null
+        repeat(20) {
+            try {
+                return URI("http://$host:$port/health").toURL()
+                    .openConnection(Proxy.NO_PROXY).getInputStream().bufferedReader().readText()
+            } catch (e: Exception) {
+                last = e
+                Thread.sleep(100)
+            }
+        }
+        throw last ?: IllegalStateException("health check failed")
+    }
 
     @Test
     fun usesPreferredPortWhenFree() = runBlocking {

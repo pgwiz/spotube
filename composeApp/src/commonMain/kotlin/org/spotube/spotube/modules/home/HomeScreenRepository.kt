@@ -22,22 +22,40 @@ import org.spotube.plugin_interfaces.plugin_apis.metadata.browse.MetadataBrowseI
 import org.spotube.plugin_interfaces.plugin_apis.metadata.browse.MetadataBrowseSection
 import org.spotube.plugin_interfaces.plugin_apis.metadata.common.PaginationResult
 import org.spotube.plugin_interfaces.plugin_apis.metadata.common.PaginationStrategy
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import org.spotube.spotube.core.db.Database
 import org.spotube.spotube.modules.plugin.PluginManager
+import kotlinx.coroutines.flow.first
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import io.github.reactivecircus.cache4k.Cache
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
+/** Last successfully loaded home content, persisted so a cold start renders instantly from
+ * cache while the plugin/network refresh runs behind it. */
+@Serializable
+data class HomeSnapshot(
+    val pluginId: String,
+    val featuredItems: List<MetadataBrowseItem>,
+    val genres: List<MetadataBrowseGenre>,
+    val selectedGenreId: String?,
+    val browseSections: Map<String, List<MetadataBrowseSection>>)
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class HomeScreenRepository(
-    private val pluginManager: PluginManager
+    private val pluginManager: PluginManager,
+    private val database: Database
 ) {
     val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
 
@@ -59,6 +77,9 @@ class HomeScreenRepository(
                 .filterNotNull()
                 .flatMapLatest { it.loggedInFlow }
                 .distinctUntilChanged()
+                // The first emission is just the restored/current state, not a change:
+                // invalidating on it threw away the caches on every cold start.
+                .drop(1)
                 .collect {
                     invalidateCaches()
                 }
@@ -70,6 +91,33 @@ class HomeScreenRepository(
         genresCache.invalidateAll()
         browseItemCache.invalidateAll()
         sublistItemCache.invalidateAll()
+        // Cached home content can be account-specific; don't render it after an auth change.
+        scope.launch {
+            runCatching { database.settingsDataStore.edit { it.remove(SNAPSHOT_KEY) } }
+        }
+    }
+
+    suspend fun loadSnapshot(): HomeSnapshot? = runCatching {
+        val json = database.settingsDataStore.data.first()[SNAPSHOT_KEY] ?: return null
+        val snapshot = snapshotJson.decodeFromString<HomeSnapshot>(json)
+        val selectedId = pluginManager.selectedMetadataPlugin.value?.pluginId
+        // At cold start the plugin may not be selected yet; render the snapshot anyway and
+        // let the refresh replace it. Once a plugin is known, never show another plugin's home.
+        if (selectedId != null && selectedId != snapshot.pluginId) null else snapshot
+    }.getOrNull()
+
+    suspend fun saveSnapshot(snapshot: HomeSnapshot) {
+        runCatching {
+            val json = snapshotJson.encodeToString(snapshot)
+            if (json.length > MAX_SNAPSHOT_CHARS) return
+            database.settingsDataStore.edit { it[SNAPSHOT_KEY] = json }
+        }
+    }
+
+    private companion object {
+        val SNAPSHOT_KEY = stringPreferencesKey("home_snapshot_v1")
+        const val MAX_SNAPSHOT_CHARS = 512_000
+        val snapshotJson = Json { ignoreUnknownKeys = true }
     }
 
     suspend fun featuredItems() = plugin?.let { plugin ->

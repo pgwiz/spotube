@@ -32,6 +32,7 @@ import org.spotube.spotube.core.zipline.permissions.PublicSuffixListRepository
 import io.ktor.client.request.get
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.utils.io.readRemaining
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -41,6 +42,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -241,18 +244,33 @@ class PluginManager(
                     mutableMapOf()
                 val ziplineServicesByPluginID = mutableMapOf<String, PluginService>()
                 try {
+                    // Start each distinct plugin concurrently: starting them one after another
+                    // made home/library wait for every selected plugin (metadata + audio +
+                    // lyrics + scrobble) to load in sequence, and one plugin throwing left
+                    // the whole flow un-emitted, so every guarded screen hung on Loading.
+                    val distinctPlugins = plugins.values.distinctBy { it.id }
+                    coroutineScope {
+                        distinctPlugins.map { plugin ->
+                            async {
+                                logger.d { "ziplineServices: creating service for ${plugin.name} (${plugin.id})" }
+                                val service = createService(plugin)
+                                runCatching { service.start() }
+                                    .onFailure {
+                                        if (it is CancellationException) throw it
+                                        logger.e(it) {
+                                            "ziplineServices: plugin ${plugin.name} (${plugin.id}) failed to start; continuing without it"
+                                        }
+                                    }
+                                    .map { plugin.id to service }
+                                    .getOrNull()
+                            }
+                        }.awaitAll().filterNotNull().forEach { (id, service) ->
+                            ziplineServicesByPluginID[id] = service
+                        }
+                    }
                     for (ability in PluginAbility.entries) {
                         val plugin = plugins[ability] ?: continue
-
-                        if (ziplineServicesByPluginID.containsKey(plugin.id)) {
-                            ziplineServices[ability] = ziplineServicesByPluginID[plugin.id]
-                        } else {
-                            logger.d { "ziplineServices: creating service for ${plugin.name} (${plugin.id})" }
-                            val service = createService(plugin)
-                            ziplineServices[ability] = service
-                            ziplineServicesByPluginID[plugin.id] = service
-                            service.start()
-                        }
+                        ziplineServices[ability] = ziplineServicesByPluginID[plugin.id]
                     }
                     emit(ziplineServices)
                     // Keep the flow alive until the next plugin is selected.
