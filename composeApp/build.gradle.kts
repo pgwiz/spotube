@@ -683,7 +683,7 @@ for (variant in variants) {
 // Gobley's CargoBuildTask attempts to populate nativeStaticLibsDefFile by scanning Cargo's build script output dir,
 // which throws java.io.FileNotFoundException on Linux runners. Disable nativeStaticLibsDefFile on Android tasks.
 afterEvaluate {
-    tasks.matching { it.name.startsWith("cargoBuildAndroid") }.configureEach {
+    tasks.matching { it.name.startsWith("cargoBuild") }.configureEach {
         (this as? gobley.gradle.cargo.tasks.CargoBuildTask)?.nativeStaticLibsDefFile?.unset()
     }
 }

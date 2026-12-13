@@ -105,10 +105,11 @@ class StreamingUrlRepository(
     private val matchedTracksRepository: TrackSourceRepository,
     private val settingsRepository: UserSettingsSource,
     private val streamUrlCacheTtlMs: Long = 5.5.hours.inWholeMilliseconds,
-    private val paths: Paths? = null
+    private val paths: Paths? = null,
+    resolutionScope: CoroutineScope? = null
 ) : KoinComponent {
 
-    private val scope: CoroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val scope: CoroutineScope = resolutionScope ?: CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     private val logger by injectLogger<StreamingUrlRepository>()
     private val streamUrlCacheMutex = Mutex()

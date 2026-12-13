@@ -8,6 +8,9 @@ import org.spotube.plugin_interfaces.plugin_apis.metadata.track.MetadataTrack
 import org.spotube.spotube.core.audioplayer.QueueEntry
 import org.spotube.spotube.modules.settings.UserSettings
 import co.touchlab.kermit.Logger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
@@ -101,7 +104,8 @@ class StreamingUrlRepositoryBehaviorTest {
             audioPlayerQueue = queue,
             matchedTracksRepository = matchedTracksRepository,
             settingsRepository = settings,
-            streamUrlCacheTtlMs = cacheTtlMs)
+            streamUrlCacheTtlMs = cacheTtlMs,
+            resolutionScope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob()))
 
         fun selectPlugin(pluginId: String, audioAPI: FakeAudioAPI = FakeAudioAPI()): FakeAudioPluginService {
             val service = FakeAudioPluginService(pluginId, audioAPI)
@@ -139,9 +143,14 @@ class StreamingUrlRepositoryBehaviorTest {
         val h = Harness()
         val loader = launch {
             delay(5_000)
-            h.selectPlugin("pluginA").audioAPI.onGetStreamsByTrack = {
+            // Configure the handler before publishing the plugin: a resolver waiting on
+            // selectedAudioPlugin wakes the moment it is set and may call getStreams
+            // before a post-selection assignment lands.
+            val api = FakeAudioAPI()
+            api.onGetStreamsByTrack = {
                 listOf(streamedSource("src1", listOf(stream("https://example.com/a.opus"))))
             }
+            h.selectPlugin("pluginA", api)
         }
 
         val info = h.repository.resolveStreamInfo(track("t1"))
